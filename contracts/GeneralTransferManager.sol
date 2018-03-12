@@ -69,7 +69,7 @@ contract GeneralTransferManager is ITransferManager, DelegablePorting {
           return ((whitelist[_to] != 0) && (whitelist[_from] != 0));
         }
         if (allowAllWhitelistIssuances) {
-          return ((_to == issuanceAddress) && (whitelist[_from] != 0));
+            return ((_from == issuanceAddress) && (whitelist[_to] != 0));
         }
         //Anyone on the whitelist can transfer provided the blocknumber is large enough
         return ((whitelist[_to] >= now) && (whitelist[_from] >= now));
