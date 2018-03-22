@@ -6,6 +6,7 @@ import '../../interfaces/IModuleFactory.sol';
 contract GeneralTransferManagerFactory is IModuleFactory {
 
   function deploy(bytes /* _data */) external returns(address) {
+    //polyToken.transferFrom(msg.sender, owner, getCost());
     return address(new GeneralTransferManager(msg.sender));
   }
 
@@ -21,5 +22,12 @@ contract GeneralTransferManagerFactory is IModuleFactory {
     return "GeneralTransferManager";
   }
 
+  function getDescription() view external returns(string) {
+    return "Manage transfers using a time based whitelist";
+  }
+
+  function getTitle() view external returns(string) {
+    return "General Transfer Manager";
+  }
 
 }
