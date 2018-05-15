@@ -373,8 +373,38 @@ contract('PercentageTransferManager', accounts => {
             await I_SecurityToken.transfer(account_investor3, web3.utils.toWei('2', 'ether'), { from: account_investor1 });
         });
 
+        it("Should get the permission", async() => {
+            let perm = await I_PercentageTransferManager.getPermissions.call();
+            assert.equal(perm.length, 0);
+        });
 
+    });
 
+    describe("Percentage Transfer Manager Factory test cases", async() => {
+        
+        it("Should get the exact details of the factory", async() => {
+            assert.equal(await I_PercentageTransferManagerFactory.getCost.call(),0);
+            assert.equal(await I_PercentageTransferManagerFactory.getType.call(),2);
+            assert.equal(web3.utils.toAscii(await I_PercentageTransferManagerFactory.getName.call())
+                        .replace(/\u0000/g, ''),
+                        "PercentageTransferManager",
+                        "Wrong Module added");
+            assert.equal(await I_PercentageTransferManagerFactory.getDescription.call(),
+                        "Restrict the number of investors",
+                        "Wrong Module added");
+            assert.equal(await I_PercentageTransferManagerFactory.getTitle.call(),
+                        "Percentage Transfer Manager",
+                        "Wrong Module added");
+            assert.equal(await I_PercentageTransferManagerFactory.getInstructions.call(),
+                        "Allows an issuer to restrict the total number of non-zero token holders",
+                        "Wrong Module added");
+            
+        });
+
+        it("Should get the tags of the factory", async() => {
+            let tags = await I_PercentageTransferManagerFactory.getTags.call();
+            assert.equal(web3.utils.toAscii(tags[0]).replace(/\u0000/g, ''), "Percentage");
+        });
     });
 
 });
