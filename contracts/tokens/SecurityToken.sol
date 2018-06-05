@@ -37,6 +37,16 @@ contract SecurityToken is ISecurityToken {
         address moduleAddress;
     }
 
+    // Structures to maintain checkpoints of balances for governance / dividends
+    struct Checkpoint {
+        uint256 checkpointId;
+        uint256 value;
+    }
+
+    mapping (address => Checkpoint[]) public checkpointBalances;
+    Checkpoint[] public checkpointTotalSupply;
+    uint256 public currentCheckpointId;
+
     address public moduleRegistry;
 
     mapping (bytes4 => bool) transferFunctions;
@@ -67,6 +77,8 @@ contract SecurityToken is ISecurityToken {
     event LogModuleBudgetChanged(uint8 indexed _moduleType, address _module, uint256 _budget);
     // Emit when all the transfers get freeze
     event LogFreezeTransfers(bool _freeze, uint256 _timestamp);
+    // Emit when new checkpoint created
+    event LogCheckpointCreated(uint256 _checkpointId, uint256 _timestamp);
 
     //if _fallback is true, then we only allow the module if it is set, if it is not set we only allow the owner
     modifier onlyModule(uint8 _moduleType, bool _fallback) {
@@ -84,8 +96,8 @@ contract SecurityToken is ISecurityToken {
     }
 
     modifier checkGranularity(uint256 _amount) {
-      require(_amount.div(granularity).mul(granularity) == _amount, "Unable to modify token balances at this granularity");
-      _;
+        require(_amount.div(granularity).mul(granularity) == _amount, "Unable to modify token balances at this granularity");
+        _;
     }
 
     /**
@@ -267,18 +279,17 @@ contract SecurityToken is ISecurityToken {
     * @dev keeps track of the number of non-zero token holders
     */
     function adjustInvestorCount(address _from, address _to, uint256 _value) internal {
-        if (_value == 0) {
+        if ((_value == 0) || (_from == _to)) {
             return;
-        }
-        // Check whether sender is moving all of their tokens
-        if (_value == balanceOf(_from)) {
-            investorCount = investorCount.sub(1);
         }
         // Check whether receiver is a new token holder
         if ((balanceOf(_to) == 0) && (_to != address(0))) {
             investorCount = investorCount.add(1);
         }
-
+        // Check whether sender is moving all of their tokens
+        if (_value == balanceOf(_from)) {
+            investorCount = investorCount.sub(1);
+        }
     }
 
     /**
@@ -299,12 +310,70 @@ contract SecurityToken is ISecurityToken {
         emit LogFreezeTransfers(freeze, now);
     }
 
+    function adjustTotalSupplyCheckpoints() internal {
+      //No checkpoints set yet
+      if (currentCheckpointId == 0) {
+          return;
+      }
+      //No previous checkpoint data - add current balance against checkpoint
+      if (checkpointTotalSupply.length == 0) {
+          checkpointTotalSupply.push(
+              Checkpoint({
+                  checkpointId: currentCheckpointId,
+                  value: totalSupply()
+              })
+          );
+          return;
+      }
+      //No new checkpoints since last update
+      if (checkpointTotalSupply[checkpointTotalSupply.length - 1].checkpointId == currentCheckpointId) {
+          return;
+      }
+      //New checkpoint, so record balance
+      checkpointTotalSupply.push(
+          Checkpoint({
+              checkpointId: currentCheckpointId,
+              value: totalSupply()
+          })
+      );
+    }
+
+    function adjustBalanceCheckpoints(address _investor) internal {
+        //No checkpoints set yet
+        if (currentCheckpointId == 0) {
+            return;
+        }
+        //No previous checkpoint data - add current balance against checkpoint
+        if (checkpointBalances[_investor].length == 0) {
+            checkpointBalances[_investor].push(
+                Checkpoint({
+                    checkpointId: currentCheckpointId,
+                    value: balanceOf(_investor)
+                })
+            );
+            return;
+        }
+        //No new checkpoints since last update
+        if (checkpointBalances[_investor][checkpointBalances[_investor].length - 1].checkpointId == currentCheckpointId) {
+            return;
+        }
+        //New checkpoint, so record balance
+        checkpointBalances[_investor].push(
+            Checkpoint({
+                checkpointId: currentCheckpointId,
+                value: balanceOf(_investor)
+            })
+        );
+    }
+
     /**
      * @dev Overloaded version of the transfer function
      */
     function transfer(address _to, uint256 _value) public returns (bool success) {
         adjustInvestorCount(msg.sender, _to, _value);
         require(verifyTransfer(msg.sender, _to, _value), "Transfer is not valid");
+        adjustBalanceCheckpoints(msg.sender);
+        adjustBalanceCheckpoints(_to);
         require(super.transfer(_to, _value));
         return true;
     }
@@ -315,6 +384,8 @@ contract SecurityToken is ISecurityToken {
     function transferFrom(address _from, address _to, uint256 _value) public returns (bool success) {
         adjustInvestorCount(_from, _to, _value);
         require(verifyTransfer(_from, _to, _value), "Transfer is not valid");
+        adjustBalanceCheckpoints(_from);
+        adjustBalanceCheckpoints(_to);
         require(super.transferFrom(_from, _to, _value));
         return true;
     }
@@ -355,6 +426,8 @@ contract SecurityToken is ISecurityToken {
     function mint(address _investor, uint256 _amount) public onlyModule(STO_KEY, true) checkGranularity(_amount) returns (bool success) {
         adjustInvestorCount(address(0), _investor, _amount);
         require(verifyTransfer(address(0), _investor, _amount), "Transfer is not valid");
+        adjustBalanceCheckpoints(_investor);
+        adjustTotalSupplyCheckpoints();
         totalSupply_ = totalSupply_.add(_amount);
         balances[_investor] = balances[_investor].add(_amount);
         emit Minted(_investor, _amount);
@@ -402,13 +475,15 @@ contract SecurityToken is ISecurityToken {
 
     /**
      * @dev Burn function used to burn the securityToken
-     * @param _value No. of token that get burned     
+     * @param _value No. of token that get burned
      */
     function burn(uint256 _value) checkGranularity(_value) public {
         adjustInvestorCount(msg.sender, address(0), _value);
         require(tokenBurner != address(0), "Token Burner contract address is not set yet");
         require(verifyTransfer(msg.sender, address(0), _value), "Transfer is not valid");
         require(_value <= balances[msg.sender], "Value should no be greater than the balance of msg.sender");
+        adjustBalanceCheckpoints(msg.sender);
+        adjustTotalSupplyCheckpoints();
         // no need to require value <= totalSupply, since that would imply the
         // sender's balance is greater than the totalSupply, which *should* be an assertion failure
 
@@ -426,4 +501,66 @@ contract SecurityToken is ISecurityToken {
             sig = bytes4(uint(sig) + uint(_data[i]) * (2 ** (8 * (len - 1 - i))));
         }
     }
+
+    /**
+     * @dev Creates a checkpoint that can be used to query historical balances / totalSuppy
+     */
+    function createCheckpoint() public onlyModule(CHECKPOINT_KEY, true) returns(uint256) {
+        require(currentCheckpointId < 2**256 - 1);
+        currentCheckpointId = currentCheckpointId + 1;
+        emit LogCheckpointCreated(currentCheckpointId, now);
+    }
+
+    /**
+     * @dev Queries totalSupply as of a defined checkpoint
+     * @param _checkpointId Checkpoint ID to query as of
+     */
+    function totalSupplyAt(uint256 _checkpointId) public view returns(uint256) {
+        return getValueAt(checkpointTotalSupply, _checkpointId, totalSupply());
+    }
+
+    function getValueAt(Checkpoint[] storage checkpoints, uint256 _checkpointId, uint256 _currentValue) internal view returns(uint256) {
+        require(_checkpointId <= currentCheckpointId);
+        //Checkpoint id 0 is when the token is first created - everyone has a zero balance
+        if (_checkpointId == 0) {
+          return 0;
+        }
+        if (checkpoints.length == 0) {
+            return _currentValue;
+        }
+        if (checkpoints[0].checkpointId >= _checkpointId) {
+            return checkpoints[0].value;
+        }
+        if (checkpoints[checkpoints.length - 1].checkpointId < _checkpointId) {
+            return _currentValue;
+        }
+        if (checkpoints[checkpoints.length - 1].checkpointId == _checkpointId) {
+            return checkpoints[checkpoints.length - 1].value;
+        }
+        uint256 min = 0;
+        uint256 max = checkpoints.length - 1;
+        while (max > min) {
+            uint256 mid = (max + min) / 2;
+            if (checkpoints[mid].checkpointId == _checkpointId) {
+                max = mid;
+                break;
+            }
+            if (checkpoints[mid].checkpointId < _checkpointId) {
+                min = mid + 1;
+            } else {
+                max = mid;
+            }
+        }
+        return checkpoints[max].value;
+    }
+
+    /**
+     * @dev Queries balances as of a defined checkpoint
+     * @param _investor Investor to query balance for
+     * @param _checkpointId Checkpoint ID to query as of
+     */
+    function balanceOfAt(address _investor, uint256 _checkpointId) public view returns(uint256) {
+        return getValueAt(checkpointBalances[_investor], _checkpointId, balanceOf(_investor));
+    }
+
 }
