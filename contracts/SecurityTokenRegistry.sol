@@ -1,55 +1,85 @@
 pragma solidity ^0.4.24;
 
-import "./interfaces/ITickerRegistry.sol";
+import "openzeppelin-solidity/contracts/math/SafeMath.sol";
 import "./tokens/SecurityToken.sol";
 import "./interfaces/ISTProxy.sol";
 import "./interfaces/ISecurityTokenRegistry.sol";
-import "./Pausable.sol";
-import "./RegistryUpdater.sol";
-import "./ReclaimTokens.sol";
+import "./storage/EternalStorage.sol";
 import "./helpers/Util.sol";
 
 /**
  * @title Registry contract for issuers to register their security tokens
  */
-contract SecurityTokenRegistry is ISecurityTokenRegistry, Util, Pausable, RegistryUpdater, ReclaimTokens {
+contract SecurityTokenRegistry is ISecurityTokenRegistry, Util, EternalStorage {
+    
+    using SafeMath for uint256;
 
-    // Versioning data
-    bytes32 public protocolVersion = "0.0.1";
-    mapping (bytes32 => address) public protocolVersionST;
-
-    // Registration fee in POLY base 18 decimals
-    uint256 public registrationFee;
-
-    struct SecurityTokenData {
-        string symbol;
-        string tokenDetails;
-    }
-
-    // Stored Security Token Data
-    mapping(address => SecurityTokenData) securityTokens;
-
-    // Stored token symbol addresses
-    mapping(string => address) symbols;
-
-    // Emit when changePolyRegistrationFee is called
-    event LogChangePolyRegistrationFee(uint256 _oldFee, uint256 _newFee);
-
+    // Emit when changeSecurityLaunchFee is called
+    event LogChangeSecurityLaunchFee(uint256 _oldFee, uint256 _newFee);
     // Emit at the time of launching of new security token
     event LogNewSecurityToken(string _ticker, address indexed _securityTokenAddress, address indexed _owner);
+    // Emit when already deployed securityToken added into the Polymath ecosystem
     event LogAddCustomSecurityToken(string _name, string _symbol, address _securityToken, uint256 _addedAt);
+    // Emit after the symbol registration
+    event LogRegisterTicker(address indexed _owner, string _symbol, string _name, bytes32 _swarmHash, uint256 indexed _timestamp);
+    // Emit when the token symbol expiry get changed
+    event LogChangeExpiryLimit(uint256 _oldExpiry, uint256 _newExpiry);
+    // Emit when changeTickerRegistrationFee is called
+    event LogChangeTickerRegistrationFee(uint256 _oldFee, uint256 _newFee);
+    // Emit when oracle address get changed
+    event LogChangeOracle(bytes32 _currency, bytes32 _denominatedCurrency, address _newOracle, address _oldOracle, uint256 _now);
+    // Emit when ownership get renounced
+    event OwnershipRenounced(address indexed previousOwner);
+    // Emit when ownership get transferred 
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+    // Emit when ecosystem get paused
+    event Pause(uint256 _timestammp);
+     // Emit when ecosystem get unpaused
+    event Unpause(uint256 _timestamp);
 
-    constructor (
-        address _polymathRegistry,
-        address _stVersionProxy,
-        uint256 _registrationFee
-    )
-    public
-    RegistryUpdater(_polymathRegistry)
+    /**
+    * @dev Throws if called by any account other than the owner.
+    */
+    modifier onlyOwner() {
+        require(msg.sender == addressStorage[keccak256("owner")]);
+        _;
+    }
+
+    /**
+    * @notice Modifier to make a function callable only when the contract is not paused.
+    */
+    modifier whenNotPaused() {
+        require(!boolStorage[keccak256("paused")], "Contract is paused");
+        _;
+    }
+
+    /**
+    * @notice Modifier to make a function callable only when the contract is paused.
+    */
+    modifier whenPaused() {
+        require(boolStorage[keccak256("paused")], "Contract is not paused");
+        _;
+    }
+
+    // Constructor
+    constructor () public
     {
-        registrationFee = _registrationFee;
-        // By default, the STR version is set to 0.0.1
-        setProtocolVersion(_stVersionProxy, "0.0.1");
+            
+    }
+
+    function initialize(address _polymathRegistry, address _stVersionProxy, uint256 _stLaunchFee, uint256 _tickerRegFee, address _polyToken, address _owner) payable public {
+        require(!boolStorage[keccak256('flag')]);
+        require(_stVersionProxy != address(0) && _polyToken != address(0) && _owner != address(0), "Input address should not be 0x");
+        require(_stLaunchFee != 0 && _tickerRegFee != 0, "Input fees should not be 0x");
+        addressStorage[keccak256("polyToken")] = _polyToken;
+        uintStorage[keccak256('stLaunchFee')] = _stLaunchFee;
+        uintStorage[keccak256('tickerRegFee')] = _tickerRegFee;
+        uintStorage[keccak256('expiryLimit')] = 15 * 1 days;
+        boolStorage[keccak256("paused")] = false;
+        addressStorage[keccak256("owner")] = _owner;
+        addressStorage[keccak256("polymathRegistry")] = _polymathRegistry;
+        _setProtocolVersion(_stVersionProxy, "0.0.1");
+        boolStorage[keccak256('flag')] = true;
     }
 
     /**
@@ -61,24 +91,28 @@ contract SecurityTokenRegistry is ISecurityTokenRegistry, Util, Pausable, Regist
      */
     function generateSecurityToken(string _name, string _symbol, string _tokenDetails, bool _divisible) external whenNotPaused {
         require(bytes(_name).length > 0 && bytes(_symbol).length > 0, "Name and Symbol string length should be greater than 0");
-        require(ITickerRegistry(tickerRegistry).checkValidity(_symbol, msg.sender, _name), "Trying to use non-valid symbol");
-        if(registrationFee > 0)
-            require(ERC20(polyToken).transferFrom(msg.sender, this, registrationFee), "Failed transferFrom because of sufficent Allowance is not provided");
+        require(_checkValidity(_symbol, msg.sender, _name), "Trying to use non-valid symbol");
+        if (uintStorage[keccak256('stLaunchFee')] > 0) {
+            uint256 _fee = uintStorage[keccak256('stLaunchFee')];
+            address _polyToken = addressStorage[keccak256("polyToken")];
+            require(ERC20(_polyToken).transferFrom(msg.sender, address(this),_fee), "Failed transferFrom because of sufficent Allowance is not provided");
+        }
         string memory symbol = upper(_symbol);
-        address newSecurityTokenAddress = ISTProxy(protocolVersionST[protocolVersion]).deployToken(
+        address newSecurityTokenAddress = ISTProxy(getProxyAddress()).deployToken(
             _name,
             symbol,
             18,
             _tokenDetails,
             msg.sender,
             _divisible,
-            polymathRegistry
+            addressStorage[keccak256("polymathRegistry")]
         );
-
-        securityTokens[newSecurityTokenAddress] = SecurityTokenData(symbol, _tokenDetails);
-        symbols[symbol] = newSecurityTokenAddress;
+        stringStorage[keccak256("securityTokens", newSecurityTokenAddress, "symbol")] = symbol;
+        stringStorage[keccak256("securityTokens", newSecurityTokenAddress, "tokenDetails")] = _tokenDetails;
+        addressStorage[keccak256("symbols", symbol)] = newSecurityTokenAddress;
         emit LogNewSecurityToken(symbol, newSecurityTokenAddress, msg.sender);
     }
+    
 
     /**
      * @notice Add a new custom (Token should follow the ISecurityToken interface) Security Token and saves it to the registry
@@ -89,14 +123,15 @@ contract SecurityTokenRegistry is ISecurityTokenRegistry, Util, Pausable, Regist
      * @param _tokenDetails off-chain details of the token
      * @param _swarmHash off-chain details about the issuer company
      */
-    function addCustomSecurityToken(string _name, string _symbol, address _owner, address _securityToken, string _tokenDetails, bytes32 _swarmHash) external onlyOwner {
+    function addCustomSecurityToken(string _name, string _symbol, address _owner, address _securityToken, string _tokenDetails, bytes32 _swarmHash) external onlyOwner whenNotPaused {
         require(bytes(_name).length > 0 && bytes(_symbol).length > 0, "Name and Symbol string length should be greater than 0");
         string memory symbol = upper(_symbol);
-        require(_securityToken != address(0) && symbols[symbol] == address(0), "Symbol is already at the polymath network or entered security token address is 0x");
+        require(_securityToken != address(0) && addressStorage[keccak256("symbols", symbol)] == address(0), "Symbol is already at the polymath network or entered security token address is 0x");
         require(_owner != address(0));
-        require(!(ITickerRegistry(tickerRegistry).isReserved(symbol, _owner, _name, _swarmHash)), "Trying to use non-valid symbol");
-        symbols[symbol] = _securityToken;
-        securityTokens[_securityToken] = SecurityTokenData(symbol, _tokenDetails);
+        require(!_isReserved(symbol, _owner, _name, _swarmHash), "Trying to use non-valid symbol");
+        addressStorage[keccak256("symbols", symbol)] = _securityToken;
+        stringStorage[keccak256("securityTokens", _securityToken, "symbol")] = symbol;
+        stringStorage[keccak256("securityTokens", _securityToken, "tokenDetails")] = _tokenDetails;
         emit LogAddCustomSecurityToken(_name, symbol, _securityToken, now);
     }
 
@@ -106,9 +141,23 @@ contract SecurityTokenRegistry is ISecurityTokenRegistry, Util, Pausable, Regist
     * @notice Changing versions does not affect existing tokens.
     */
     function setProtocolVersion(address _stVersionProxyAddress, bytes32 _version) public onlyOwner {
-        protocolVersion = _version;
-        protocolVersionST[_version] = _stVersionProxyAddress;
+        _setProtocolVersion(_stVersionProxyAddress, _version);
     }
+
+    /**
+    * @notice Changes the protocol version and the SecurityToken contract
+    * @notice Used only by Polymath to upgrade the SecurityToken contract and add more functionalities to future versions
+    * @notice Changing versions does not affect existing tokens.
+    */
+    function _setProtocolVersion(address _stVersionProxyAddress, bytes32 _version) internal {
+        bytes32Storage[keccak256('protocolVersion')] = _version;
+        addressStorage[keccak256('protocolVersionST', bytes32Storage[keccak256('protocolVersion')])] = _stVersionProxyAddress;
+    }
+    
+    function getProxyAddress() public view returns(address) {
+        return addressStorage[keccak256('protocolVersionST', bytes32Storage[keccak256('protocolVersion')])];
+    }
+    
 
     //////////////////////////////
     ///////// Get Functions
@@ -120,7 +169,7 @@ contract SecurityTokenRegistry is ISecurityTokenRegistry, Util, Pausable, Regist
      */
     function getSecurityTokenAddress(string _symbol) external view returns (address) {
         string memory __symbol = upper(_symbol);
-        return symbols[__symbol];
+        return addressStorage[keccak256("symbols", __symbol)];
     }
 
      /**
@@ -132,9 +181,9 @@ contract SecurityTokenRegistry is ISecurityTokenRegistry, Util, Pausable, Regist
      */
     function getSecurityTokenData(address _securityToken) external view returns (string, address, string) {
         return (
-            securityTokens[_securityToken].symbol,
+            stringStorage[keccak256("securityTokens", _securityToken, "symbol")],
             Ownable(_securityToken).owner(),
-            securityTokens[_securityToken].tokenDetails
+            stringStorage[keccak256("securityTokens", _securityToken, "tokenDetails")]
         );
     }
 
@@ -144,31 +193,200 @@ contract SecurityTokenRegistry is ISecurityTokenRegistry, Util, Pausable, Regist
     * @return bool
     */
     function isSecurityToken(address _securityToken) external view returns (bool) {
-        return (keccak256(bytes(securityTokens[_securityToken].symbol)) != keccak256(""));
+        return (keccak256(bytes(stringStorage[keccak256("securityTokens", _securityToken, "symbol")])) != keccak256(""));
     }
 
     /**
      * @notice set the ticker registration fee in POLY tokens
-     * @param _registrationFee registration fee in POLY tokens (base 18 decimals)
+     * @param _stLaunchFee registration fee in POLY tokens (base 18 decimals)
      */
-    function changePolyRegistrationFee(uint256 _registrationFee) external onlyOwner {
-        require(registrationFee != _registrationFee);
-        emit LogChangePolyRegistrationFee(registrationFee, _registrationFee);
-        registrationFee = _registrationFee;
+    function changeSecurityLaunchFee(uint256 _stLaunchFee) external onlyOwner {
+        require(uintStorage[keccak256('stLaunchFee')] != _stLaunchFee);
+        emit LogChangeSecurityLaunchFee(uintStorage[keccak256('stLaunchFee')], _stLaunchFee);
+        uintStorage[keccak256('stLaunchFee')] = _stLaunchFee;
     }
 
     /**
-     * @notice pause registration function
+     * @notice Register the token symbol for its particular owner
+     * @notice Once the token symbol is registered to its owner then no other issuer can claim
+     * @notice its ownership. If the symbol expires and its issuer hasn't used it, then someone else can take it.
+     * @param _symbol token symbol
+     * @param _tokenName Name of the token
+     * @param _owner Address of the owner of the token
+     * @param _swarmHash Off-chain details of the issuer and token
      */
-    function unpause() public onlyOwner  {
-        _unpause();
+    function registerTicker(address _owner, string _symbol, string _tokenName, bytes32 _swarmHash) public whenNotPaused {
+        require(_owner != address(0), "Owner should not be 0x");
+        require(bytes(_symbol).length > 0 && bytes(_symbol).length <= 10, "Ticker length should always between 0 & 10");
+        if(uintStorage[keccak256('tickerRegFee')] > 0)
+            require(ERC20(addressStorage[keccak256("polyToken")]).transferFrom(msg.sender, address(this), uintStorage[keccak256('tickerRegFee')]), "Failed transferFrom because of sufficent Allowance is not provided");
+        string memory symbol = upper(_symbol);
+        require(_expiryCheck(symbol), "Ticker is already reserved");
+        _storeSymbolDetails(symbol, _owner, now, _tokenName, _swarmHash, false);
+        emit LogRegisterTicker (_owner, symbol, _tokenName, _swarmHash, now);
     }
 
     /**
-     * @notice unpause registration function
+     * @notice Change the expiry time for the token symbol
+     * @param _newExpiry new time period for token symbol expiry
      */
-    function pause() public onlyOwner {
-        _pause();
+    function changeExpiryLimit(uint256 _newExpiry) public onlyOwner {
+        require(_newExpiry >= 1 days, "Expiry should greater than or equal to 1 day");
+        emit LogChangeExpiryLimit(uintStorage[keccak256('expiryLimit')], _newExpiry);
+        uintStorage[keccak256('expiryLimit')] = _newExpiry;
     }
 
+    /**
+     * @notice Check the validity of the symbol
+     * @param _symbol token symbol
+     * @param _owner address of the owner
+     * @param _tokenName Name of the token
+     * @return bool
+     */
+    function _checkValidity(string _symbol, address _owner, string _tokenName) internal returns(bool) {
+        string memory symbol = upper(_symbol);
+        require(boolStorage[keccak256("registeredSymbols", symbol, "status")] != true, "Symbol status should not equal to true");
+        require(addressStorage[keccak256("registeredSymbols", symbol, "owner")] == _owner, "Owner of the symbol should matched with the requested issuer address");
+        require(uintStorage[keccak256("registeredSymbols", symbol, "timestamp")].add(uintStorage[keccak256('expiryLimit')]) >= now, "Ticker should not be expired");
+        stringStorage[keccak256("registeredSymbols", symbol, "tokenName")] = _tokenName;
+        boolStorage[keccak256("registeredSymbols", symbol, "status")] = true;
+        return true;
+    }
+
+    /**
+     * @notice Check the symbol is reserved or not
+     * @param _symbol Symbol of the token
+     * @param _owner Owner of the token
+     * @param _tokenName Name of the token
+     * @param _swarmHash off-chain hash
+     * @return bool
+     */
+     function _isReserved(string _symbol, address _owner, string _tokenName, bytes32 _swarmHash) internal returns(bool) {
+        string memory symbol = upper(_symbol);
+        if (addressStorage[keccak256("registeredSymbols", symbol, "owner")] == _owner && ! _expiryCheck(symbol)) {
+            boolStorage[keccak256("registeredSymbols", symbol, "status")] = true;
+            return false;
+        }
+        else if (addressStorage[keccak256("registeredSymbols", symbol, "owner")] == address(0) || _expiryCheck(symbol)) {
+            _storeSymbolDetails(symbol, _owner, now, _tokenName, _swarmHash, false);
+            emit LogRegisterTicker (_owner, symbol, _tokenName, _swarmHash, now);
+            return false;
+        } else
+            return true;
+     }
+
+    /**
+     * @notice Returns the owner and timestamp for a given symbol
+     * @param _symbol symbol
+     * @return address
+     * @return uint256
+     * @return string
+     * @return bytes32
+     * @return bool
+     */
+    function getTickerDetails(string _symbol) external view returns (address, uint256, string, bytes32, bool) {
+        string memory symbol = upper(_symbol);
+        if (boolStorage[keccak256("registeredSymbols", symbol, "status")] == true || uintStorage[keccak256("registeredSymbols", symbol, "timestamp")].add(uintStorage[keccak256('expiryLimit')]) > now) {
+            return
+            (
+                addressStorage[keccak256("registeredSymbols", _symbol, "owner")],
+                uintStorage[keccak256("registeredSymbols", _symbol, "timestamp")],
+                stringStorage[keccak256("registeredSymbols", _symbol, "tokenName")],
+                bytes32Storage[keccak256("registeredSymbols", _symbol, "swarmHash")],
+                boolStorage[keccak256("registeredSymbols", _symbol, "status")]
+            );
+        }else
+            return (address(0), uint256(0), "", bytes32(0), false);
+    }
+
+    /**
+     * @notice To re-initialize the token symbol details if symbol validity expires
+     * @param _symbol token symbol
+     * @return bool
+     */
+    function _expiryCheck(string _symbol) internal returns(bool) {
+        if (addressStorage[keccak256("registeredSymbols", _symbol, "owner")] != address(0)) {
+            if (now > uintStorage[keccak256("registeredSymbols", _symbol, "timestamp")].add(uintStorage[keccak256('expiryLimit')]) && boolStorage[keccak256("registeredSymbols", _symbol, "status")] != true) {
+                _storeSymbolDetails(_symbol, address(0), uint256(0), "", bytes32(0), false);
+                return true;
+            } else
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * @notice Internal function use to store the symbol details
+     */
+    function _storeSymbolDetails(string _symbol, address _owner, uint256 _timestamp, string _tokenName, bytes32 _swarmHash, bool _status) internal {
+        addressStorage[keccak256("registeredSymbols", _symbol, "owner")] = _owner;
+        uintStorage[keccak256("registeredSymbols", _symbol, "timestamp")] = _timestamp;
+        stringStorage[keccak256("registeredSymbols", _symbol, "tokenName")] = _tokenName;
+        bytes32Storage[keccak256("registeredSymbols", _symbol, "swarmHash")] = _swarmHash;
+        boolStorage[keccak256("registeredSymbols", _symbol, "status")] = _status;
+    }
+
+    /**
+     * @notice set the ticker registration fee in POLY tokens
+     * @param _tickerRegFee registration fee in POLY tokens (base 18 decimals)
+     */
+    function changeTickerRegistrationFee(uint256 _tickerRegFee) external onlyOwner {
+        require(uintStorage[keccak256('tickerRegFee')] != _tickerRegFee);
+        emit LogChangeTickerRegistrationFee(uintStorage[keccak256('tickerRegFee')], _tickerRegFee);
+        uintStorage[keccak256('tickerRegFee')] = _tickerRegFee;
+    }
+
+    /**
+    * @notice Reclaim all ERC20Basic compatible tokens
+    * @param _tokenContract The address of the token contract
+    */
+    function reclaimERC20(address _tokenContract) external onlyOwner {
+        require(_tokenContract != address(0));
+        ERC20Basic token = ERC20Basic(_tokenContract);
+        uint256 balance = token.balanceOf(address(this));
+        require(token.transfer(addressStorage[keccak256("owner")], balance));
+    }
+
+    /**
+    * @dev Allows the current owner to relinquish control of the contract.
+    */
+    function renounceOwnership() public onlyOwner {
+        emit OwnershipRenounced(addressStorage[keccak256("owner")]);
+        addressStorage[keccak256("owner")] = address(0);
+    }
+
+    /**
+    * @dev Allows the current owner to transfer control of the contract to a newOwner.
+    * @param _newOwner The address to transfer ownership to.
+    */
+    function transferOwnership(address _newOwner) public onlyOwner {
+        _transferOwnership(_newOwner);
+    }
+
+    /**
+    * @dev Transfers control of the contract to a newOwner.
+    * @param _newOwner The address to transfer ownership to.
+    */
+    function _transferOwnership(address _newOwner) internal {
+        require(_newOwner != address(0));
+        emit OwnershipTransferred(addressStorage[keccak256("owner")], _newOwner);
+        addressStorage[keccak256("owner")] = _newOwner;
+    }
+
+    /**
+    * @notice called by the owner to pause, triggers stopped state
+    */
+    function pause() external whenNotPaused onlyOwner {
+        boolStorage[keccak256("paused")] = true;
+        emit Pause(now);
+    }
+
+    /**
+    * @notice called by the owner to unpause, returns to normal state
+    */
+    function unpause() external whenPaused onlyOwner {
+        boolStorage[keccak256("paused")] = false;
+        emit Unpause(now);
+    }
+ 
 }
