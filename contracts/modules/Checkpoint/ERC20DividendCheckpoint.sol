@@ -13,13 +13,13 @@ import "../../interfaces/IERC20.sol";
 contract ERC20DividendCheckpoint is ICheckpoint, Module {
     using SafeMath for uint256;
 
+    uint256 public EXCLUDED_ADDRESS_LIMIT = 50;
     bytes32 public constant DISTRIBUTE = "DISTRIBUTE";
 
     struct Dividend {
       uint256 checkpointId;
       uint256 created; // Time at which the dividend was created
       uint256 maturity; // Time after which dividend can be claimed - set to 0 to bypass
-      uint256 expiry;  // Time until which dividend can be claimed - after this time any remaining amount can be withdrawn by issuer - set to very high value to bypass
       address token; // Address of ERC20 token that dividend is denominated in
       uint256 amount; // Dividend amount in base token amounts
       uint256 claimedAmount; // Amount of dividend claimed so far
